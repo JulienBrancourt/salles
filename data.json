@@ -2481,8 +2481,8 @@
         "examen": "",
         "categorie": "salle banalisée",
         "reserve": "",
-        "observation": "accès par l'extérieur",
-        "accessibilite": "",
+        "observation": "",
+        "accessibilite": "accès par l'extérieur",
         "batiment": "E"
     },
     {
