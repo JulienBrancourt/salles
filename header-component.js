@@ -13,6 +13,7 @@ class AppHeader extends HTMLElement {
           <a href="todo.html">Mémo Citadelle</a>
           <a href="edt.html">Emplois du temps</a>
           <a href="edt_v2.html">edt dev</a>
+          <a href="csv.html">Analyse CSV</a>
         </div>
         <div class="theme-switch">
           <select id="styleSelect" class="field" aria-label="Style">
