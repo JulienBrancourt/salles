@@ -1,7 +1,9 @@
 /* EDT_v2 – Planning des salles Citadelle (grille horaire 8h–20h)
- * Entrées : un CSV d'export d'emploi du temps + data.json (liste des salles)
- * + enseignants.json (correspondance code -> "Nom Prénom", à la racine du projet).
- * Les salles affichées sont celles de data.json dont le code commence par "CITA".
+ * Entrée : export « Disponibilité des salles (JJ_MM_AAAA - 08_00 à 20_00 - … min).csv »
+ *   (colonnes Site, Nom, Début, Fin, Catégorie, Matière(s), Personnel, Remarques…, une journée par fichier,
+ *   la date étant lue dans le préambule « Date;JJ/MM/AAAA »).
+ * + data.json (liste des salles, pour afficher aussi les salles libres).
+ * Seules les salles Citadelle (nom commençant par « CIT- ») sont affichées.
  */
 (function () {
   'use strict';
@@ -20,14 +22,9 @@
   var $json = document.getElementById('jsonfile');
   var $jsonLabel = document.getElementById('jsonlabel');
   var $print_out = document.getElementById('print-out');
-  var $tjson = document.getElementById('teachersfile');
-  var $tjsonLabel = document.getElementById('teacherslabel');
 
   var rooms = null;                // [{key, nom, code, batiment}]
   var lastState = null;            // {days:[{day,events,weeks}], roomList, title} du dernier rendu
-  var teachers = null;             // {codeNormalisé: "Nom Prénom"}
-  var TEACHERS_KEY = 'edt_enseignants';   // clé localStorage (copie privée, propre à ce navigateur)
-  var unmatched = {};              // codes enseignants du CSV absents de enseignants.json
   var lastCsv = null;              // dernier CSV lu (pour re-rendu après chargement de data.json)
 
   /* ---------- Utilitaires ---------- */
@@ -74,13 +71,18 @@
     try {
       return new TextDecoder('utf-8', { fatal: true }).decode(buf).replace(/^\uFEFF/, '');
     } catch (e) {
-      return new TextDecoder('windows-1252').decode(buf);
+      return new TextDecoder('windows-1252').decode(buf).replace(/^\u00EF\u00BB\u00BF/, '');
     }
   }
 
   function parseCSV(text) {
     var rows = [], row = [], cur = '', q = false, i, c;
-    var sep = (text.split('\n', 5).join('\n').split(';').length > text.split('\n', 5).join('\n').split(',').length) ? ';' : ',';
+    var head = text.split('\n', 40).join('\n');
+    var sep = ';', best = -1;
+    [';', ',', '\t'].forEach(function (c) {
+      var n = head.split(c).length;
+      if (n > best) { best = n; sep = c; }
+    });
     for (i = 0; i < text.length; i++) {
       c = text[i];
       if (q) {
@@ -96,69 +98,104 @@
     return rows;
   }
 
-  function parseEvents(rows) {
-    var h = -1, i;
-    for (i = 0; i < rows.length; i++) {
-      var low = rows[i].map(function (x) { return x.trim().toLowerCase(); });
-      if (low.indexOf('day') >= 0 && low.indexOf('start') >= 0) { h = i; break; }
-    }
-    if (h < 0) throw new Error("En-têtes introuvables (colonnes Day, Start, End… attendues).");
-    var cols = {};
-    rows[h].forEach(function (n, idx) { cols[n.trim().toLowerCase()] = idx; });
-    function g(r, n) { return (r[cols[n]] || '').trim(); }
+  function norm(x) {
+    return String(x || '').replace(/^\uFEFF|^\u00EF\u00BB\u00BF/, '').trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  }
 
-    var title = rows.slice(0, h).map(function (r) { return r.join(' ').trim(); }).filter(Boolean).join(' – ');
-    var events = [], skipped = 0;
-    rows.slice(h + 1).forEach(function (r) {
-      if (!r.length || !r.some(function (x) { return x.trim(); })) return;
-      var s = toMin(g(r, 'start')), e = toMin(g(r, 'end'));
-      var day = g(r, 'day').toLowerCase();
-      if (s == null || e == null || e <= s || !day) { skipped++; return; }
-      var keys = g(r, 'rooms').split(';').map(roomKey).filter(Boolean);
-      if (!keys.length) { skipped++; return; }
+  function pad(n) { return (n < 10 ? '0' : '') + n; }
+
+  // Numéro de semaine ISO (même numérotation que l'ancien export : 03/12/2026 -> 49)
+  function isoWeek(d) {
+    var t = new Date(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()));
+    var n = t.getUTCDay() || 7;
+    t.setUTCDate(t.getUTCDate() + 4 - n);
+    var y0 = new Date(Date.UTC(t.getUTCFullYear(), 0, 1));
+    return Math.ceil(((t - y0) / 86400000 + 1) / 7);
+  }
+
+  // "03/12/2026" ou "03_12_2026" -> Date locale
+  function parseDate(s) {
+    var m = /(\d{1,2})[\/_.-](\d{1,2})[\/_.-](\d{4})/.exec(s || '');
+    return m ? new Date(+m[3], +m[2] - 1, +m[1]) : null;
+  }
+
+  // Personnel, ou à défaut « Enseignant : X » des remarques
+  function staffOf(personnel, remarques) {
+    if (personnel) return personnel.replace(/\s*;\s*/g, ', ');
+    var m = /enseignant\s*:\s*([^;\n]+)/i.exec(remarques || '');
+    return m ? m[1].trim() : '';
+  }
+
+  // Ligne d'en-têtes : contient « site » et « nom » (n'importe où, accents/casse ignorés)
+  function isHeader(low) { return low.indexOf('site') >= 0 && low.indexOf('nom') >= 0; }
+
+  // Repère les colonnes par leur nom ; à défaut, par leur position par rapport à « Nom »
+  // (ordre de l'export : Nom, Capacité, ID, Début, Fin, Durée, Catégorie, Matière(s), Personnel, Groupe(s), Département, Remarques)
+  function headerCols(low) {
+    var nom = low.indexOf('nom');
+    function find(re, off) {
+      for (var i = 0; i < low.length; i++) if (re.test(low[i])) return i;
+      return nom + off;
+    }
+    return {
+      nom: nom,
+      start: find(/^d.{0,3}but$/, 3),
+      end: find(/^fin$/, 4),
+      cat: find(/^cat.{0,3}gorie$/, 6),
+      module: find(/^mati.{0,3}re/, 7),
+      personnel: find(/^personnel$/, 8),
+      remarks: find(/^remarque/, 11)
+    };
+  }
+
+  function parseEvents(rows, fileName) {
+    // Préambule : titre (1re ligne) + date (ligne « Date ; JJ/MM/AAAA »)
+    var title = '', date = null, i;
+    for (i = 0; i < rows.length; i++) {
+      var cells = rows[i].map(norm);
+      if (isHeader(cells)) break;
+      var fi = cells.findIndex(Boolean);
+      if (fi < 0) continue;
+      if (!title) title = rows[i][fi].replace(/^\uFEFF|^\u00EF\u00BB\u00BF/, '').trim();
+      if (cells[fi] === 'date' && !date) date = parseDate(rows[i].slice(fi + 1).join(' '));
+    }
+    if (!date) date = parseDate(fileName);
+    if (!date) throw new Error("Date introuvable (ligne « Date » du fichier ou date dans le nom du fichier attendue).");
+    var day = DAYS[(date.getDay() + 6) % 7];
+    var weeks = String(isoWeek(date));
+    var dateStr = pad(date.getDate()) + '/' + pad(date.getMonth() + 1) + '/' + date.getFullYear();
+    title = (title || 'Salles réservées') + ' – ' + day + ' ' + dateStr;
+
+    var events = [], skipped = 0, other = 0, cols = null, found = false;
+    rows.forEach(function (r) {
+      var low = r.map(norm);
+      // En-têtes (répétés pour chaque « Coordination … » du fichier)
+      if (isHeader(low)) { cols = headerCols(low); found = true; return; }
+      if (!cols || !r.some(function (x) { return x.trim(); })) return;
+      function g(n) { return cols[n] < 0 ? '' : (r[cols[n]] || '').trim(); }
+      var nom = g('nom');
+      if (!nom) return;                                  // titre de section (« Coordination … ») ou ligne vide
+      var key = roomKey(nom);
+      if (!key) { other++; return; }                     // salle hors Citadelle : ignorée
+      var s = toMin(g('start')), e = toMin(g('end'));
+      if (s == null || e == null || e <= s) { skipped++; return; }
       events.push({
-        day: day, start: s, end: e, weeks: g(r, 'weeks'),
-        category: g(r, 'category'), module: g(r, 'modules'), staff: g(r, 'staff'),
-        rooms: keys, roomsRaw: g(r, 'rooms')
+        day: day, start: s, end: e, weeks: weeks,
+        category: g('cat'), module: g('module'),
+        staff: staffOf(g('personnel'), g('remarks')),
+        rooms: [key], roomsRaw: nom
       });
     });
-    return { title: title, events: events, skipped: skipped };
-  }
-
-  /* ---------- Enseignants ---------- */
-
-  function normCode(c) { return String(c || '').trim().replace(/\s+/g, ' ').toLowerCase(); }
-
-  function lookupTeacher(code) {
-    return teachers ? teachers[normCode(code)] || null : null;
-  }
-
-  // "M9557" ou "MOREL DOMINIQUE [M9557]" (plusieurs séparés par ";") -> "Morel Dominique, Dupont Jean"
-  function teacherNames(staff) {
-    if (!staff) return '';
-    return staff.split(';').map(function (s) {
-      s = s.trim();
-      if (!s) return '';
-      var t = lookupTeacher(s);
-      if (!t) {
-        var m = /\[([^\]]+)\]/.exec(s);
-        if (m) t = lookupTeacher(m[1]);                       // "NOM PRENOM [CODE]"
-        if (!t) t = lookupTeacher(s.replace(/\s*\[[^\]]*\]\s*$/, ''));   // "CODE [suffixe]" -> "CODE"
-      }
-      if (!t && teachers) unmatched[s] = true;
-      return t || s;                 // code non trouvé : on garde la valeur brute
-    }).filter(Boolean).join(', ');
+    if (!found) throw new Error("En-têtes introuvables (colonnes Site, Nom, Début, Fin… attendues). Début du fichier lu : " +
+      rows.slice(0, 6).map(function (r) { return r.slice(0, 4).join('|'); }).join(' // ').slice(0, 300));
+    return { title: title, events: events, skipped: skipped, other: other };
   }
 
   /* ---------- Libellés des créneaux ---------- */
 
-  // "REEES02 - Education et sociétés" -> "Education et sociétés" (sans le code du module)
+  // Plusieurs matières possibles, séparées par « ; »
   function moduleNames(mod) {
-    return mod.split(';').map(function (m) {
-      m = m.trim();
-      var i = m.search(/\s+-\s+/);
-      return (i >= 0 ? m.slice(i).replace(/^\s+-\s+/, '') : m).trim();
-    }).filter(Boolean).join(' / ');
+    return mod.split(';').map(function (m) { return m.trim(); }).filter(Boolean).join(' / ');
   }
 
   function typeClass(cat) {
@@ -260,7 +297,7 @@
         var names = moduleNames(ev.module);
         var line1 = cls === 'indispo' ? 'Indisponible' : (names ? names + ' · ' + ev.category : ev.category);
         blk.appendChild(el('span', 'edt-l1', line1));
-        var teacher = cls === 'indispo' ? '' : teacherNames(ev.staff);
+        var teacher = cls === 'indispo' ? '' : ev.staff;
         blk.appendChild(el('span', 'edt-l2', fmt(ev.start) + '–' + fmt(ev.end) + (teacher ? ' · ' + teacher : '')));
         blk.title = [ev.category, ev.module, fmt(ev.start) + '–' + fmt(ev.end),
           teacher && 'Enseignant : ' + teacher, 'Salle(s) : ' + ev.roomsRaw].filter(Boolean).join('\n');
@@ -276,8 +313,7 @@
 
   function render(csv) {
     $out.textContent = '';
-    unmatched = {};
-    var data = parseEvents(csv.rows);
+    var data = parseEvents(csv.rows, csv.name);
     var base = rooms ? rooms.slice() : [];
     var known = {};
     base.forEach(function (r) { known[r.key] = true; });
@@ -311,11 +347,8 @@
     });
 
     var msg = data.events.length + ' créneaux · ' + Object.keys(usedTotal).length + '/' + roomList.length + ' salles occupées';
-    if (data.skipped) msg += ' · ' + data.skipped + ' ligne(s) ignorée(s)';
+    if (data.skipped) msg += ' · ' + data.skipped + ' ligne(s) Citadelle ignorée(s)';
     if (extraList.length) msg += ' · ' + extraList.length + ' salle(s) hors data.json : ' + extraList.map(function (r) { return r.key; }).join(', ');
-    var nUnmatched = Object.keys(unmatched).length;
-    if (!teachers) msg += ' · enseignants.json non chargé (codes affichés tels quels)';
-    else if (nUnmatched) msg += ' · ' + nUnmatched + ' code(s) enseignant non trouvé(s) : ' + Object.keys(unmatched).slice(0, 5).join(', ') + (nUnmatched > 5 ? '…' : '');
     if (!rooms) msg += ' · data.json non chargé (salles déduites du CSV)';
     $status.textContent = csv.name + ' – ' + msg;
     $print.disabled = false;
@@ -367,34 +400,6 @@
       });
   }
 
-  /* ---------- Chargement des enseignants (enseignants.json) ---------- */
-
-  // Accepte [{"Nom Prénom": "...", "Code": "..."}, ...]
-  function setTeachers(arr) {
-    teachers = {};
-    arr.forEach(function (x) {
-      var name = x['Nom Prénom'] || x['Nom Prenom'] || x.nom || '';
-      var code = x.Code != null ? x.Code : x.code;
-      if (code != null && name) teachers[normCode(code)] = name;
-    });
-    $tjsonLabel.hidden = true;
-  }
-
-  function loadTeachersFetch() {
-    return fetch('enseignants.json', { cache: 'no-cache' })
-      .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
-      .then(setTeachers)
-      .catch(function () {
-        // Pas de enseignants.json sur le serveur (cas voulu : fichier non publié) :
-        // on reprend la copie mémorisée dans ce navigateur lors d'un chargement manuel précédent.
-        var saved = null;
-        try { saved = JSON.parse(localStorage.getItem(TEACHERS_KEY)); } catch (e) {}
-        if (Array.isArray(saved)) { setTeachers(saved); return; }
-        teachers = null;
-        $tjsonLabel.hidden = false;     // chargement manuel possible
-      });
-  }
-
   /* ---------- Événements ---------- */
 
   function safeRender() {
@@ -408,7 +413,7 @@
     $status.textContent = 'Lecture de ' + f.name + '…';
     f.arrayBuffer().then(function (buf) {
       lastCsv = { name: f.name, rows: parseCSV(decode(buf)) };
-      return Promise.all([roomsReady, teachersReady]).then(safeRender);
+      return roomsReady.then(safeRender);
     });
     $file.value = '';
   });
@@ -423,18 +428,6 @@
     $json.value = '';
   });
 
-  $tjson.addEventListener('change', function () {
-    var f = $tjson.files[0];
-    if (!f) return;
-    f.text().then(function (t) {
-      var arr = JSON.parse(t);
-      setTeachers(arr);
-      try { localStorage.setItem(TEACHERS_KEY, JSON.stringify(arr)); } catch (e) {}   // mémorisé pour les prochaines visites
-      if (lastCsv) safeRender(); else $status.textContent = 'enseignants.json chargé (mémorisé dans ce navigateur). Chargez le CSV.';
-    }).catch(function () { $status.textContent = 'enseignants.json invalide.'; });
-    $tjson.value = '';
-  });
-
   $print.addEventListener('click', function () {
     var old = document.title;
     document.title = 'Planning_Citadelle';         // nom proposé pour le fichier PDF
@@ -442,7 +435,6 @@
     document.title = old;
   });
 
-  var teachersReady = loadTeachersFetch();
   var roomsReady = loadRoomsFetch().then(function () {
     if (rooms) $status.textContent = 'Aucun fichier chargé (' + rooms.length + ' salles Citadelle connues).';
   });
