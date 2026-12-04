@@ -87,9 +87,14 @@
       c = text[i];
       if (q) {
         if (c === '"') {
-          if (text[i + 1] === '"') { cur += '"'; i++; } else q = false;
+          var nx = text[i + 1];
+          if (nx === '"') { cur += '"'; i++; }
+          // un guillemet ne ferme le champ que s'il est suivi d'un séparateur / fin de ligne / fin de fichier ;
+          // sinon c'est un guillemet « sauvage » à l'intérieur du texte (ex. : NIVEAU "APPLICATE")
+          else if (nx === undefined || nx === sep || nx === '\n' || nx === '\r') q = false;
+          else cur += c;
         } else cur += c;
-      } else if (c === '"') q = true;
+      } else if (c === '"' && cur === '') q = true;   // ouverture seulement en début de champ
       else if (c === sep) { row.push(cur); cur = ''; }
       else if (c === '\n') { row.push(cur); rows.push(row); row = []; cur = ''; }
       else if (c !== '\r') cur += c;
