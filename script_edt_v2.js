@@ -55,14 +55,24 @@
     return k.toUpperCase();
   }
 
-  function sortRooms(a, b) {
-    var ha = /^Hall/.test(a.key), hb = /^Hall/.test(b.key);
-    if (ha !== hb) return ha ? 1 : -1;                 // les halls en dernier
-    return a.key.localeCompare(b.key, 'fr', { numeric: true });
+  // Libellé d'affichage : « Citadelle_E000_Hall » -> « E000 Hall », « Citadelle_C002_Amphi_Henri_de_Rouvroy » -> « C002 Amphi Henri de Rouvroy »
+  function roomLabel(raw) {
+    var m = /Citadelle_(.+)$/i.exec((raw || '').trim());
+    return m ? m[1].replace(/_+/g, ' ').trim() : null;
   }
 
+  // Bâtiment d'une salle : « B002 » -> B ; « Hall E » -> E (le hall est rattaché à son bâtiment)
   function buildingOf(key) {
-    return /^Hall/.test(key) ? 'Halls' : key.charAt(0);
+    return /^Hall/i.test(key) ? key.replace(/^Hall\s*/i, '').charAt(0).toUpperCase() : key.charAt(0);
+  }
+
+  // Tri par bâtiment ; dans un bâtiment, le hall en premier puis les salles par numéro
+  function sortRooms(a, b) {
+    var ba = buildingOf(a.key), bb = buildingOf(b.key);
+    if (ba !== bb) return ba.localeCompare(bb, 'fr');
+    var ha = /^Hall/.test(a.key), hb = /^Hall/.test(b.key);
+    if (ha !== hb) return ha ? -1 : 1;
+    return a.key.localeCompare(b.key, 'fr', { numeric: true });
   }
 
   /* ---------- Lecture du CSV ---------- */
@@ -269,7 +279,7 @@
       var b = buildingOf(room.key);
       if (b !== lastB) {
         var trb = el('tr', 'edt-bld');
-        var tdb = el('td', null, b === 'Halls' ? 'Halls' : 'Bâtiment ' + b);
+        var tdb = el('td', null, 'Bâtiment ' + b);
         tdb.colSpan = 2;
         trb.appendChild(tdb);
         tbody.appendChild(trb);
@@ -326,10 +336,10 @@
     // Salles du CSV absentes de data.json : ajoutées en fin de liste pour ne rien perdre
     var extra = {};
     data.events.forEach(function (ev) {
-      ev.rooms.forEach(function (k) { if (!known[k] && !extra[k]) extra[k] = { key: k, label: k, title: k + ' (absente de data.json)' }; });
+      ev.rooms.forEach(function (k) { if (!known[k] && !extra[k]) { var lb = roomLabel(ev.roomsRaw) || k; extra[k] = { key: k, label: lb, title: lb + ' (absente de data.json)' }; } });
     });
     var extraList = Object.keys(extra).map(function (k) { return extra[k]; }).sort(sortRooms);
-    var roomList = base.concat(extraList);
+    var roomList = base.concat(extraList).sort(sortRooms);   // tri global : chaque bâtiment reste groupé (salles hors data.json incluses)
 
     if (data.title) $out.appendChild(el('p', 'edt-sub', data.title));
 
