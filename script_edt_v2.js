@@ -46,7 +46,7 @@
   }
 
   // Clé normalisée d'une salle : "CIT-B002 - 90 max", "CITA- G121 - 8 max", "CIT-J-101 …" -> "B002", "G121", "J101", "Hall B"
-  var ROOM_RE = /CITA?-\s*(Hall\s*[A-Z]|[A-Z]-?\d+)/i;
+  var ROOM_RE = /(?:CITA?-|Citadelle_)\s*(Hall\s*[A-Z]|[A-Z]-?\d+)/i;   // formats « CIT-B002 » (ancien) et « Citadelle_B002_… » (nouveau)
   function roomKey(s) {
     var m = ROOM_RE.exec(s || '');
     if (!m) return null;
